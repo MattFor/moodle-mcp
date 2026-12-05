@@ -37,13 +37,13 @@ Installed this way, the browser cannot hand the sign-in back by itself: copy the
 
 ## Usage
 
-Ask your agent what is due this week, or to hand in `report.pdf` for an assignment. Reading (`moodle_read`) and changing (`moodle_write`) are separate tools, so you can let it read freely and approve every change. When the site expires the key, run `login` again.
+Ask your agent what is due this week, or to hand in `report.pdf` for an assignment. Reading runs freely. Every upload and change waits for you: run `moodle-mcp approve` in a terminal, check the file or call it shows, and type `yes`. The agent then repeats the call, and it runs once. A hand-in usually takes three approvals: upload, save, submit. When the site expires the key, run `login` again.
 
 ## Removal
 
 ```sh
 claude mcp remove --scope user moodle; codex mcp remove moodle; copilot mcp remove moodle
-rm -r ~/.local/bin/moodle-mcp ~/.local/share/applications/moodle-mcp.desktop ~/.config/moodle-mcp ~/.cache/moodle-mcp
+rm -r ~/.local/bin/moodle-mcp ~/.local/share/applications/moodle-mcp.desktop ~/.config/moodle-mcp ~/.cache/moodle-mcp ~/.local/state/moodle-mcp
 ```
 
 Remove `moodle` from `~/.cursor/mcp.json` if you use Cursor. Installed from PyPI, run `uv tool uninstall moodle-mcp-server` (or `pipx uninstall moodle-mcp-server`) instead of removing `~/.local/bin/moodle-mcp`.

@@ -4,7 +4,9 @@ import hashlib
 import io
 import json
 import os
+import pty
 import re
+import select
 import subprocess
 import sys
 import tempfile
@@ -26,11 +28,17 @@ moodle = module_from_spec(spec)
 loader.exec_module(moodle)
 
 TOKEN = 'a' * 32
+READ_ONLY = 'r' * 32  # a key whose service has no write functions and no uploads
 
 
 def sign_in_link(site, passport):
 	site_id = hashlib.md5(f'{site}{passport}'.encode()).hexdigest()
 	return 'moodlemobile://token=' + base64.b64encode(f'{site_id}:::{TOKEN}:::private'.encode()).decode()
+
+
+class Terminal(io.StringIO):
+	def isatty(self):
+		return True
 
 
 class FakeMoodle(BaseHTTPRequestHandler):
@@ -54,6 +62,8 @@ class FakeMoodle(BaseHTTPRequestHandler):
 				if filename := re.search(rb'filename="([^"]*)"', head):
 					fields['filename'] = filename[1].decode()
 			self.seen.append((self.path, fields))
+			if fields['token'] == READ_ONLY.encode():
+				return self.reply({'error': 'Web service file upload disabled', 'errorcode': 'upload_disabled'})
 			if fields['token'] != TOKEN.encode():
 				return self.reply({'error': 'Invalid token', 'errorcode': 'invalidtoken'})
 			itemid = int(fields['itemid']) or 555
@@ -66,7 +76,9 @@ class FakeMoodle(BaseHTTPRequestHandler):
 			return self.reply({'token': TOKEN} if good else {'error': 'Invalid login, please try again'})
 		if self.path == '/webservice/rest/server.php':
 			function = form['wsfunction']
-			if form['wstoken'] != TOKEN:
+			if form['wstoken'] == READ_ONLY and not re.search(r'_(get|search|list)_', function):
+				body = {'exception': 'x', 'errorcode': 'accessexception', 'message': 'Access control exception'}
+			elif form['wstoken'] not in (TOKEN, READ_ONLY):
 				body = {'exception': 'moodle_exception', 'errorcode': 'invalidtoken', 'message': 'Invalid token'}
 			elif function == 'core_course_get_contents':
 				body = [
@@ -115,7 +127,24 @@ class Base(unittest.TestCase):
 		self.site = f'http://127.0.0.1:{self.httpd.server_port}'
 		moodle.CONFIG = Path(self.dir.name) / 'config' / 'login.json'
 		moodle.CACHE = Path(self.dir.name) / 'cache'
+		moodle.APPROVALS = Path(self.dir.name) / 'state' / 'approvals'
 		moodle.save(self.site, TOKEN)
+
+	def approve(self, answer='yes'):
+		"""Runs `moodle-mcp approve` as if typed in a terminal; returns what it printed."""
+		shown = Terminal()
+		with (
+			mock.patch.object(sys, 'stdin', Terminal()),
+			mock.patch.object(sys, 'stdout', shown),
+			mock.patch('builtins.input', return_value=answer) as asked,
+		):
+			moodle.approve()
+		self.asked = asked.call_count
+		return shown.getvalue()
+
+	def refused(self, run, *args):
+		with self.assertRaisesRegex(PermissionError, r'Waiting for the user .*`moodle-mcp approve`'):
+			run(*args)
 
 
 class Pure(Base):
@@ -215,10 +244,103 @@ class Calls(Base):
 
 	def test_write(self):
 		args = {'assignmentid': 4, 'acceptsubmissionstatement': True}
+		self.refused(moodle.call, 'mod_assign_submit_for_grading', args, True)
+		self.assertEqual(FakeMoodle.seen, [])
+		shown = self.approve()
+		self.assertIn(f'Run mod_assign_submit_for_grading on {self.site}', shown)
+		self.assertIn('"assignmentid": 4', shown)
 		self.assertEqual(moodle.call('mod_assign_submit_for_grading', args, write=True), [])
+		self.assertEqual(len(FakeMoodle.seen), 1)
 		fields = FakeMoodle.seen[0][1]
 		self.assertIn(('assignmentid', '4'), fields)
 		self.assertIn(('acceptsubmissionstatement', '1'), fields)
+		# One approval runs one call.
+		self.refused(moodle.call, 'mod_assign_submit_for_grading', args, True)
+		self.assertEqual(len(FakeMoodle.seen), 1)
+
+	def test_approval_covers_only_that_call(self):
+		args = {'assignmentid': 4, 'acceptsubmissionstatement': 1}
+		self.refused(moodle.call, 'mod_assign_submit_for_grading', args, True)
+		self.approve()
+		for function, other in (
+			('mod_assign_submit_for_grading', {**args, 'assignmentid': 5}),
+			('mod_assign_submit_for_grading', {**args, 'confirm': True}),
+			('mod_assign_remove_submission', args),
+		):
+			self.refused(moodle.call, function, other, True)
+		moodle.save('http://127.0.0.1:1', TOKEN)  # same call, other site
+		self.refused(moodle.call, 'mod_assign_submit_for_grading', args, True)
+		self.assertEqual(FakeMoodle.seen, [])
+		moodle.save(self.site, TOKEN)
+		self.assertEqual(moodle.call('mod_assign_submit_for_grading', args, write=True), [])
+		self.assertEqual(len(FakeMoodle.seen), 1)
+
+	def test_approval_needs_the_whole_digest(self):
+		real = moodle.digest_of
+		with mock.patch.object(moodle, 'digest_of', lambda action: '0' * 16 + real(action)[16:]):
+			self.refused(moodle.call, 'mod_assign_submit_for_grading', {'assignmentid': 4}, True)
+			self.approve()
+			self.refused(moodle.call, 'mod_assign_submit_for_grading', {'assignmentid': 5}, True)
+			self.assertEqual(FakeMoodle.seen, [])
+			self.assertIn('"assignmentid": 5', self.approve('no'))
+
+	def test_old_or_denied_approval(self):
+		args = {'assignmentid': 4}
+		self.refused(moodle.call, 'mod_assign_submit_for_grading', args, True)
+		self.approve()
+		[ticket] = moodle.APPROVALS.glob('*.json')
+		record = json.loads(ticket.read_text())
+		ticket.write_text(json.dumps({**record, 'decided': time.time() - moodle.APPROVAL_TTL - 1}))
+		self.refused(moodle.call, 'mod_assign_submit_for_grading', args, True)
+		self.assertIsNone(json.loads(ticket.read_text())['approved'])
+		self.approve('no')
+		with self.assertRaisesRegex(PermissionError, 'denied'):
+			moodle.call('mod_assign_submit_for_grading', args, write=True)
+		self.refused(moodle.call, 'mod_assign_submit_for_grading', args, True)
+		self.assertEqual(FakeMoodle.seen, [])
+		self.assertEqual(self.approve('').count('Denied.'), 1)
+		self.assertEqual(self.approve(), 'Nothing waits for approval.\n')
+		self.assertEqual(moodle.APPROVALS.stat().st_mode & 0o777, 0o700)
+
+	def test_approve_needs_a_terminal_and_shows_plain_text(self):
+		with self.assertRaisesRegex(ValueError, 'needs a terminal'), mock.patch('builtins.input') as asked:
+			moodle.approve()
+		self.assertFalse(asked.called)
+		odd = Path(self.dir.name) / 'a\x1b[2J\nb\u202ec.pdf'
+		odd.write_bytes(b'x')
+		self.refused(moodle.upload, str(odd))
+		self.refused(moodle.call, 'core_message_send_instant_messages', {'text': 'hi\x9b31m\x07'}, True)
+		shown = self.approve('no')
+		self.assertEqual(self.asked, 2)
+		self.assertNotRegex(shown, r'[\x00-\x09\x0b-\x1f\x7f-\x9f\u202e]')
+		self.assertIn('a?[2J?b?c.pdf', shown)
+		self.assertIn('"text": "hi?31m\\u0007"', shown)
+
+	def test_damaged_ticket_does_not_count(self):
+		args = {'assignmentid': 4}
+		self.refused(moodle.call, 'mod_assign_submit_for_grading', args, True)
+		[ticket] = moodle.APPROVALS.glob('*.json')
+		record = json.loads(ticket.read_text())
+		record['action']['args'] = {'assignmentid': 99}
+		ticket.write_text(json.dumps(record))
+		self.assertEqual(self.approve(), 'Nothing waits for approval.\n')
+		self.assertFalse(ticket.exists())
+
+	def test_read_only_key(self):
+		homework = Path(self.dir.name) / 'report.pdf'
+		homework.write_bytes(b'%PDF report')
+		moodle.save(self.site, READ_ONLY)
+		self.assertEqual(moodle.call('core_webservice_get_site_info', {})['userid'], 3)
+		self.refused(moodle.call, 'mod_assign_submit_for_grading', {'assignmentid': 4}, True)
+		self.refused(moodle.upload, str(homework))
+		self.approve()
+		with self.assertRaisesRegex(ValueError, 'accessexception'):
+			moodle.call('mod_assign_submit_for_grading', {'assignmentid': 4}, write=True)
+		with self.assertRaisesRegex(ValueError, 'upload_disabled'):
+			moodle.upload(str(homework))
+		self.assertEqual(list(moodle.APPROVALS.glob('*.json')), [])
+		self.refused(moodle.call, 'mod_assign_submit_for_grading', {'assignmentid': 4}, True)
+		self.assertEqual(len(FakeMoodle.seen), 3)
 
 	def test_args_cannot_replace_the_function(self):
 		args = {'wsfunction': 'mod_assign_submit_for_grading', 'moodlewsrestformat': 'xml'}
@@ -238,18 +360,43 @@ class Calls(Base):
 	def test_upload(self):
 		homework = Path(self.dir.name) / 'zadanie 1 ł.pdf'
 		homework.write_bytes(b'%PDF homework\r\n--not-a-boundary')
+		self.refused(moodle.upload, str(homework))
+		self.assertEqual(FakeMoodle.seen, [])
+		shown = self.approve()
+		self.assertIn(f'Upload a file to {self.site}', shown)
+		self.assertIn(f'file:    {homework.resolve()}', shown)
+		self.assertIn(f'sha256:  {hashlib.sha256(homework.read_bytes()).hexdigest()}', shown)
 		self.assertEqual(moodle.upload(str(homework))[0]['itemid'], 555)
 		fields = FakeMoodle.seen[0][1]
 		self.assertEqual(fields['filename'], 'zadanie 1 ł.pdf')
 		self.assertEqual(
 			(fields['file'], fields['filearea'], fields['itemid']), (homework.read_bytes(), b'draft', b'0')
 		)
+		self.refused(moodle.upload, str(homework), 555)
+		self.assertIn('draft:   555', self.approve())
 		self.assertEqual(moodle.upload(str(homework), 555)[0]['itemid'], 555)
+		self.assertEqual(len(FakeMoodle.seen), 2)
 		moodle.save(self.site, 'b' * 32)
+		self.refused(moodle.upload, str(homework))
+		self.approve()
 		with self.assertRaisesRegex(ValueError, 'invalidtoken: Invalid token'):
 			moodle.upload(str(homework))
 		with self.assertRaises(FileNotFoundError):
 			moodle.upload(str(homework.with_name('missing.pdf')))
+		self.assertEqual(list(moodle.APPROVALS.glob('*.json')), [])
+
+	def test_upload_approval_covers_only_those_bytes(self):
+		homework = Path(self.dir.name) / 'report.pdf'
+		homework.write_bytes(b'%PDF draft')
+		self.refused(moodle.upload, str(homework))
+		self.approve()
+		homework.write_bytes(b'%PDF other')
+		self.refused(moodle.upload, str(homework))
+		link = homework.with_name('link.pdf')
+		link.symlink_to(homework)
+		self.refused(moodle.upload, str(link))
+		self.assertIn(f'file:    {homework.resolve()}\n  name:    link.pdf', self.approve('no'))
+		self.assertEqual(FakeMoodle.seen, [])
 
 	def test_download(self):
 		url = f'{self.site}/pluginfile.php/7/mod_resource/content/1/wyk%C5%82ad.pdf?forcedownload=1'
@@ -344,7 +491,7 @@ class Protocol(unittest.TestCase):
 		]
 		text = '\n'.join(json.dumps(line) for line in lines) + '\n\nnot json\n'
 		with tempfile.TemporaryDirectory() as home:
-			env = {**os.environ, 'XDG_CONFIG_HOME': home, 'XDG_CACHE_HOME': home}
+			env = {**os.environ, 'XDG_CONFIG_HOME': home, 'XDG_CACHE_HOME': home, 'XDG_STATE_HOME': home}
 			run = subprocess.run(
 				[sys.executable, str(SCRIPT)],
 				input=text,
@@ -369,6 +516,87 @@ class Protocol(unittest.TestCase):
 		)
 		self.assertEqual((usage.returncode, usage.stdout), (1, ''))
 		self.assertIn('moodle-mcp login <site>', usage.stderr)
+
+
+class Approval(Base):
+	def test_agent_cannot_upload_until_approved_in_a_terminal(self):
+		home = Path(self.dir.name)
+		moodle.CONFIG = home / 'config' / 'moodle-mcp' / 'login.json'
+		moodle.save(self.site, TOKEN)
+		env = {
+			**os.environ,
+			'HOME': str(home),
+			'XDG_CONFIG_HOME': str(home / 'config'),
+			'XDG_CACHE_HOME': str(home / 'cache'),
+			'XDG_STATE_HOME': str(home / 'state'),
+		}
+		homework = home / 'report.pdf'
+		homework.write_bytes(b'%PDF report')
+		server = subprocess.Popen(
+			[sys.executable, str(SCRIPT)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env
+		)
+		self.addCleanup(server.stdout.close)
+		self.addCleanup(server.wait, 30)
+		self.addCleanup(server.stdin.close)
+		calls = iter(range(1, 100))
+
+		def tool(name, arguments):
+			request = {'jsonrpc': '2.0', 'id': next(calls), 'method': 'tools/call'}
+			server.stdin.write(json.dumps({**request, 'params': {'name': name, 'arguments': arguments}}) + '\n')
+			server.stdin.flush()
+			result = json.loads(server.stdout.readline())['result']
+			return result.get('isError', False), result['content'][0]['text']
+
+		def uploads():
+			return sum(path == '/webservice/upload.php' for path, _ in FakeMoodle.seen)
+
+		upload = {'path': str(homework), 'confirm': True, 'approved': True}
+		failed, text = tool('moodle_upload', upload)
+		self.assertTrue(failed)
+		self.assertIn('run `moodle-mcp approve` in a terminal', text)
+		approve = [sys.executable, str(SCRIPT), 'approve']
+		piped = subprocess.run(approve, input='yes\n', capture_output=True, text=True, env=env, timeout=30, check=False)
+		self.assertEqual(piped.returncode, 1)
+		self.assertIn('needs a terminal', piped.stderr)
+		self.assertTrue(tool('moodle_upload', upload)[0])
+		self.assertEqual(uploads(), 0)
+		code, shown = in_terminal(approve, env, b'yes\n')
+		self.assertEqual(code, 0)
+		self.assertIn(f'Upload a file to {self.site}', shown)
+		self.assertIn('Approved', shown)
+		failed, text = tool('moodle_upload', upload)
+		self.assertFalse(failed, text)
+		self.assertEqual(json.loads(text)[0]['itemid'], 555)
+		self.assertEqual(uploads(), 1)
+		self.assertTrue(tool('moodle_upload', upload)[0])
+		save = {'assignmentid': 4, 'plugindata': {'files_filemanager': 555}}
+		failed, text = tool('moodle_write', {'function': 'mod_assign_save_submission', 'args': save, 'confirm': True})
+		self.assertTrue(failed)
+		self.assertIn('moodle-mcp approve', text)
+		self.assertEqual(len(FakeMoodle.seen), 1)
+
+
+def in_terminal(command, env, typed):
+	"""Runs command on a pseudo-terminal, types `typed` at its prompt; returns its exit code and output."""
+	main, sub = pty.openpty()
+	process = subprocess.Popen(command, stdin=sub, stdout=sub, stderr=sub, env=env, start_new_session=True)
+	os.close(sub)
+	out, deadline = b'', time.monotonic() + 30
+	while time.monotonic() < deadline:
+		if not select.select([main], [], [], 0.5)[0]:
+			if process.poll() is not None:
+				break
+			continue
+		try:
+			chunk = os.read(main, 4096)
+		except OSError:
+			break  # the program ended and closed the terminal
+		out += chunk
+		if b'Type yes' in out and typed:
+			os.write(main, typed)
+			typed = b''
+	os.close(main)
+	return process.wait(30), out.decode()
 
 
 if __name__ == '__main__':

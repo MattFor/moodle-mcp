@@ -3,6 +3,7 @@
 
 moodle-mcp                serve MCP on stdin/stdout (what agents run)
 moodle-mcp login <site>   sign in and save the access key
+moodle-mcp approve        approve or deny the uploads and changes that agents asked for
 moodle-mcp <link>         (run by the browser) pass the moodlemobile:// sign-in link to a waiting login
 """
 
@@ -19,6 +20,7 @@ import secrets
 import select
 import sys
 import termios
+import time
 import urllib.parse
 import urllib.request
 import webbrowser
@@ -27,6 +29,9 @@ from pathlib import Path
 VERSION = '1.0.3'
 CONFIG = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'moodle-mcp' / 'login.json'
 CACHE = Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache') / 'moodle-mcp'
+APPROVALS = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local' / 'state') / 'moodle-mcp' / 'approvals'
+PENDING_TTL = 3600
+APPROVAL_TTL = 600
 MAX_DOWNLOAD = 200 << 20
 # call_external_functions would run any other function past these checks.
 BLOCKED = re.compile(r'token|autologin|key|password|call_external')
@@ -47,8 +52,10 @@ Common calls:
 Only functions with _get_, _search_ or _list_ in their name run here; moodle_write runs the rest."""
 
 WRITE_HELP = """Call a Moodle web-service function that changes something, as the user; returns its JSON.
-Ask the user before calling it: submissions, posts and messages are seen by teachers and other students.
-Hand in homework:
+Every call needs the user's approval. The first call changes nothing and returns an approval ID: tell the user,
+who checks it with `moodle-mcp approve` in a terminal; then repeat the same call. One approval runs one call.
+Submissions, posts and messages are seen by teachers and other students.
+Hand in homework (the user approves each step):
 1. moodle_upload each file into one draft area (pass the first upload's itemid to the rest)
 2. mod_assign_save_submission {assignmentid, plugindata: {files_filemanager: <itemid>}}
    (online text: plugindata.onlinetext_editor {text, format: 1, itemid: <itemid>})
@@ -83,7 +90,8 @@ TOOLS = [
 	},
 	{
 		'name': 'moodle_upload',
-		'description': 'Upload a local file into a private draft area on Moodle; returns the draft `itemid` for moodle_write.',
+		'description': 'Upload a local file into a private draft area on Moodle; returns the draft `itemid` for moodle_write. '
+		'Needs the user\'s approval, as moodle_write does: repeat the call after they run `moodle-mcp approve`.',
 		'inputSchema': {
 			'type': 'object',
 			'properties': {
@@ -181,9 +189,108 @@ def post(url, fields, data=None, content_type=None, timeout=60):
 	return urllib.request.urlopen(urllib.request.Request(url, body, headers), timeout=timeout)
 
 
+def digest_of(action):
+	return hashlib.sha256(json.dumps(action, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def read_ticket(path):
+	try:
+		record = json.loads(path.read_text(encoding='utf-8'))
+	except (OSError, ValueError):
+		return None
+	if not isinstance(record, dict) or not isinstance(record.get('action'), dict):
+		return None
+	if not all(isinstance(record.get(field, 0), (int, float)) for field in ('asked', 'decided')):
+		return None
+	# Only a record that matches its own action and file name counts, so what `approve` shows is what runs.
+	digest = digest_of(record['action'])
+	return record if record.get('digest') == digest and path.name == f'{digest[:16]}.json' else None
+
+
+def write_ticket(path, record):
+	APPROVALS.mkdir(mode=0o700, parents=True, exist_ok=True)
+	partial = path.with_name(f'{path.name}.part')
+	with open(os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w', encoding='utf-8') as file:
+		json.dump(record, file, ensure_ascii=False)
+	os.replace(partial, path)
+
+
+def approval(action):
+	"""Uses up the user's approval of exactly this action, or files it for `moodle-mcp approve` and refuses."""
+	digest = digest_of(action)
+	ticket = APPROVALS / f'{digest[:16]}.json'
+	record = read_ticket(ticket)
+	if record and record['digest'] != digest:
+		record = None  # another action with the same file name
+	now = time.time()
+	waiting = (
+		f'Waiting for the user to approve this (ID {digest[:16]}): ask them to run `moodle-mcp approve` in a terminal '
+		f'on {os.uname().nodename}, then repeat this call with the same arguments.'
+	)
+	if record and record.get('approved') is True and 0 <= now - record.get('decided', 0) < APPROVAL_TTL:
+		try:
+			ticket.unlink()  # one call per approval: a second caller finds it gone
+		except FileNotFoundError:
+			raise PermissionError('That approval was already used.') from None
+		return
+	if record and record.get('approved') is False:
+		ticket.unlink(missing_ok=True)
+		raise PermissionError(f'The user denied this (ID {digest[:16]}). Do not ask again unless they say so.')
+	if not (record and record.get('approved') is None and 0 <= now - record.get('asked', 0) < PENDING_TTL):
+		write_ticket(ticket, {'digest': digest, 'asked': now, 'approved': None, 'action': action})
+	raise PermissionError(waiting)
+
+
+def plain(text):
+	"""Control and direction characters, which could hide what is approved, become '?'."""
+	return re.sub(r'[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]', '?', str(text))
+
+
+def describe(record):
+	action, when = record['action'], dt.datetime.fromtimestamp(record['asked']).strftime('%H:%M')
+	head = f'(asked at {when}, ID {record["digest"][:16]})'
+	if action.get('tool') == 'moodle_upload':
+		rows = [
+			f'Upload a file to {plain(action.get("site"))} {head}',
+			f'  file:    {plain(action.get("path"))}',
+			f'  name:    {plain(action.get("name"))}',
+			f'  size:    {plain(action.get("size"))} bytes',
+			f'  sha256:  {plain(action.get("sha256"))}',
+			f'  draft:   {plain(action.get("itemid") or "new")}',
+		]
+	else:
+		rows = [f'Run {plain(action.get("function"))} on {plain(action.get("site"))} {head}', '  args:']
+		# json.dumps escapes newlines inside strings, so each line here is one line of the JSON.
+		dump = json.dumps(action.get('args'), ensure_ascii=False, indent=2)
+		rows += [f'    {plain(line)}' for line in dump.split('\n')]
+	return '\n'.join(rows)
+
+
+def approve():
+	"""Shows each upload or change that waits, as the server will run it, and saves the user's answer."""
+	if not (sys.stdin.isatty() and sys.stdout.isatty()):
+		raise ValueError('approve needs a terminal: run it yourself, not through an agent.')
+	now, waiting = time.time(), []
+	for path in sorted(APPROVALS.glob('*.json')):
+		record = read_ticket(path)
+		if record and record.get('approved') is None and 0 <= now - record.get('asked', 0) < PENDING_TTL:
+			waiting.append((record['asked'], path, record))
+		elif not record or now - record.get('decided', record.get('asked', 0)) >= PENDING_TTL:
+			path.unlink(missing_ok=True)
+	if not waiting:
+		print('Nothing waits for approval.')
+	for _, path, record in sorted(waiting, key=lambda item: item[0]):
+		print(describe(record))
+		yes = input('Type yes to approve, Enter to deny: ').strip().lower() == 'yes'
+		write_ticket(path, {**record, 'approved': yes, 'decided': time.time()})
+		print('Approved: the agent may repeat the call once in the next 10 minutes.\n' if yes else 'Denied.\n')
+
+
 def call(function, args, write=False):
 	check(function, write)
 	site, key = signed_in()
+	if write:
+		approval({'tool': 'moodle_write', 'site': site, 'function': function, 'args': args})
 	# PHP keeps the last of repeated fields, so ours go after args or args could swap in an unchecked function
 	fields = [*flatten(args), ('wstoken', key), ('wsfunction', function), ('moodlewsrestformat', 'json')]
 	with post(f'{site}/webservice/rest/server.php', fields) as response:
@@ -197,11 +304,15 @@ def call(function, args, write=False):
 
 def upload(path, itemid=0):
 	site, key = signed_in()
-	file = Path(path).expanduser()
-	content = file.read_bytes()
+	given = Path(path).expanduser()
+	# Read once: the bytes that were approved are the bytes that are sent.
+	content = given.read_bytes()
+	name = re.sub(r'["\r\n]', '_', given.name)
+	itemid = int(itemid)
+	action = {'tool': 'moodle_upload', 'site': site, 'path': str(given.resolve()), 'name': name, 'itemid': itemid}
+	approval({**action, 'size': len(content), 'sha256': hashlib.sha256(content).hexdigest()})
 	boundary = secrets.token_hex(16)
-	name = re.sub(r'["\r\n]', '_', file.name)
-	fields = {'token': key, 'filearea': 'draft', 'itemid': str(int(itemid))}
+	fields = {'token': key, 'filearea': 'draft', 'itemid': str(itemid)}
 	parts = [f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n' for k, v in fields.items()]
 	head = f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{name}"\r\n'
 	head += 'Content-Type: application/octet-stream\r\n\r\n'
@@ -395,6 +506,14 @@ def login(address):
 
 def main():
 	args = sys.argv[1:]
+	if args == ['approve']:
+		try:
+			approve()
+		except (ValueError, OSError) as error:
+			sys.exit(f'moodle-mcp: {error}')
+		except (KeyboardInterrupt, EOFError):
+			sys.exit('\nmoodle-mcp: stopped; the rest still wait')
+		return
 	if args[:1] == ['login'] or (len(args) == 1 and args[0].startswith('moodlemobile:')):
 		try:
 			if args[0] != 'login':
