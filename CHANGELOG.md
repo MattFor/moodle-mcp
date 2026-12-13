@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.2.0] - 19:37 CET 13-12-2026
+
+### Added
+
+- `moodle-mcp allow`: allow uploads and writes for a duration (`30m`, `2h`, `1d`), `until <time>`, `--calls N`, `--only PAT`, or `always`; revoke with `allow off`.
+- `moodle-mcp approve`: type a duration (such as `30m`) or `always` at the prompt to allow the next calls too.
+- `moodle-mcp --no-approval`: start the MCP server with approval disabled for that client.
+
 ## [1.1.0] - 00:06 CET 06-12-2026
 
 ### Changed
@@ -36,6 +44,7 @@
 - `moodle-mcp login <site>`: signs in through the browser, which hands the key back to the terminal, or with a password on sites without single sign-on.
 - `install`: registers the `moodlemobile://` link handler and, with `--mcp`, the server with Claude Code, Codex, Copilot CLI and Cursor.
 
+[1.2.0]: https://github.com/MattFor/moodle-mcp/releases/tag/v1.2.0
 [1.1.0]: https://github.com/MattFor/moodle-mcp/releases/tag/v1.1.0
 [1.0.3]: https://github.com/MattFor/moodle-mcp/releases/tag/v1.0.3
 [1.0.2]: https://github.com/MattFor/moodle-mcp/releases/tag/v1.0.2
