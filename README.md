@@ -37,7 +37,21 @@ Installed this way, the browser cannot hand the sign-in back by itself: copy the
 
 ## Usage
 
-Ask your agent what is due this week, or to hand in `report.pdf` for an assignment. Reading runs freely. Every upload and change waits for you: run `moodle-mcp approve` in a terminal, check the file or call it shows, and type `yes`. The agent then repeats the call, and it runs once. A hand-in usually takes three approvals: upload, save, submit. When the site expires the key, run `login` again.
+Ask your agent what is due this week, or to hand in `report.pdf` for an assignment. Reading runs freely.
+
+By default, every upload and change waits for you. Run `moodle-mcp approve` in a terminal, check the action it shows, and type `yes` (once), a duration like `30m`, or `always`.
+
+You can also manage allowances directly:
+
+```sh
+moodle-mcp allow 30m                                # allow for 30 minutes (s, m, h, d, w)
+moodle-mcp allow until 22:00                        # allow until a local time or date
+moodle-mcp allow --calls 3 --only 'moodle_upload,mod_assign_*'
+moodle-mcp allow always                             # never ask until turned off
+moodle-mcp allow off                                # require approval again
+```
+
+To disable approval for one MCP client, pass `--no-approval` when registering the server (`moodle-mcp --no-approval`). Functions that handle keys, tokens or passwords, or call other functions, stay blocked either way. When the site expires the key, run `login` again.
 
 ## Removal
 

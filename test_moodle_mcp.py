@@ -91,7 +91,11 @@ class FakeMoodle(BaseHTTPRequestHandler):
 				]
 			elif function == 'core_webservice_get_site_info':
 				body = {'userid': 3, 'fullname': 'Test Student'}
-			elif function == 'mod_assign_submit_for_grading':
+			elif function in (
+				'mod_assign_save_submission',
+				'mod_assign_submit_for_grading',
+				'mod_forum_add_discussion_post',
+			):
 				body = []
 			else:
 				body = {'exception': 'x', 'errorcode': 'accessexception', 'message': 'Access control exception'}
@@ -140,6 +144,14 @@ class Base(unittest.TestCase):
 		):
 			moodle.approve()
 		self.asked = asked.call_count
+		return shown.getvalue()
+
+	def allow(self, *args, tty=True):
+		"""Runs `moodle-mcp allow ...`; returns what it printed."""
+		shown = Terminal() if tty else io.StringIO()
+		stdin = Terminal() if tty else io.StringIO()
+		with mock.patch.object(sys, 'stdin', stdin), mock.patch.object(sys, 'stdout', shown):
+			moodle.allow(list(args))
 		return shown.getvalue()
 
 	def refused(self, run, *args):
@@ -209,6 +221,43 @@ class Pure(Base):
 		self.assertEqual(self.receive('', from_browser=link), link)
 		self.assertEqual(self.receive(f'\n \n{link}\n'), f'{link}\n')
 		self.assertFalse((moodle.CACHE / '.login').exists())
+
+	def test_parse_duration_and_until(self):
+		self.assertEqual(moodle.parse_duration('45s'), 45)
+		self.assertEqual(moodle.parse_duration('30m'), 1800)
+		self.assertEqual(moodle.parse_duration('1H30M'), 5400)
+		self.assertEqual(moodle.parse_duration('2d12h'), 216000)
+		self.assertEqual(moodle.parse_duration('1w'), 604800)
+		for bad in ('', '0m', '0s', '-5m', '30', '1.5h', 'always', 'yes'):
+			self.assertIsNone(moodle.parse_duration(bad), msg=bad)
+		now = time.time()
+		# HH:MM earlier than now rolls forward to tomorrow; later stays today.
+		import datetime as dt
+
+		base = dt.datetime.fromtimestamp(now).astimezone()
+		ahead = base + dt.timedelta(minutes=10)
+		behind = base - dt.timedelta(minutes=10)
+		if ahead.date() == base.date():
+			got = moodle.parse_until(ahead.strftime('%H:%M'), now=now)
+			self.assertTrue(0 < got - now <= 660)
+		if behind.date() == base.date():
+			got = moodle.parse_until(behind.strftime('%H:%M'), now=now)
+			self.assertTrue(85000 < got - now <= 86400)
+		future_iso = (base + dt.timedelta(hours=2)).strftime('%Y-%m-%dT%H:%M')
+		self.assertGreater(moodle.parse_until(future_iso, now=now), now)
+		future_utc = (dt.datetime.fromtimestamp(now, dt.timezone.utc) + dt.timedelta(hours=2)).strftime(
+			'%Y-%m-%dT%H:%M:%SZ'
+		)
+		self.assertGreater(moodle.parse_until(future_utc, now=now), now)
+		for bad in ('25:99', 'not-a-time'):
+			with self.assertRaisesRegex(ValueError, 'Not a valid time', msg=bad):
+				moodle.parse_until(bad, now=now)
+		past_iso = (base - dt.timedelta(hours=1)).strftime('%Y-%m-%dT%H:%M')
+		with self.assertRaisesRegex(ValueError, 'in the past'):
+			moodle.parse_until(past_iso, now=now)
+		far_iso = (base + dt.timedelta(days=4000)).strftime('%Y-%m-%dT%H:%M')
+		with self.assertRaisesRegex(ValueError, 'too far ahead'):
+			moodle.parse_until(far_iso, now=now)
 
 	def receive(self, typed, from_browser=None):
 		read_end, write_end = os.pipe()
@@ -303,7 +352,12 @@ class Calls(Base):
 		self.assertEqual(moodle.APPROVALS.stat().st_mode & 0o777, 0o700)
 
 	def test_approve_needs_a_terminal_and_shows_plain_text(self):
-		with self.assertRaisesRegex(ValueError, 'needs a terminal'), mock.patch('builtins.input') as asked:
+		with (
+			mock.patch.object(sys, 'stdin', io.StringIO()),
+			mock.patch.object(sys, 'stdout', io.StringIO()),
+			self.assertRaisesRegex(ValueError, 'needs a terminal'),
+			mock.patch('builtins.input') as asked,
+		):
 			moodle.approve()
 		self.assertFalse(asked.called)
 		odd = Path(self.dir.name) / 'a\x1b[2J\nb\u202ec.pdf'
@@ -397,6 +451,121 @@ class Calls(Base):
 		self.refused(moodle.upload, str(link))
 		self.assertIn(f'file:    {homework.resolve()}\n  name:    link.pdf', self.approve('no'))
 		self.assertEqual(FakeMoodle.seen, [])
+
+	def test_allow_duration_expiry_and_off(self):
+		homework = Path(self.dir.name) / 'report.pdf'
+		homework.write_bytes(b'%PDF report')
+		self.assertIn('Approval required', self.allow(tty=False))
+		self.assertIn('Approval required', self.allow('status', tty=False))
+		self.refused(moodle.upload, str(homework))
+		shown = self.allow('30m')
+		self.assertIn('allowed for 30m', shown)
+		self.assertEqual(moodle.allowance_file().stat().st_mode & 0o777, 0o600)
+		# Covered waiting ticket was cleared; repeated upload and writes run freely.
+		self.assertEqual(list(moodle.APPROVALS.glob('*.json')), [])
+		self.assertEqual(moodle.upload(str(homework))[0]['itemid'], 555)
+		self.assertEqual(moodle.call('mod_assign_save_submission', {'assignmentid': 4}, write=True), [])
+		self.assertEqual(moodle.call('mod_assign_submit_for_grading', {'assignmentid': 4}, write=True), [])
+		self.assertEqual(len(FakeMoodle.seen), 3)
+		self.assertIn('allowed for ', self.allow('status', tty=False))
+		# Expired window unlinks itself and re-enables approval.
+		record = json.loads(moodle.allowance_file().read_text())
+		moodle.allowance_file().write_text(
+			json.dumps({**record, 'granted': time.time() - 60, 'until': time.time() - 1})
+		)
+		self.refused(moodle.call, 'mod_assign_submit_for_grading', {'assignmentid': 4}, True)
+		self.assertFalse(moodle.allowance_file().exists())
+		# `allow off` works without a terminal and immediately revokes.
+		self.allow('1h')
+		self.assertIn('Approval required', self.allow('off', tty=False))
+		self.refused(moodle.call, 'mod_assign_submit_for_grading', {'assignmentid': 4}, True)
+
+	def test_allow_always_calls_only_and_until(self):
+		homework = Path(self.dir.name) / 'report.pdf'
+		homework.write_bytes(b'%PDF report')
+		# Always: runs repeatedly, omits approval text from tools/list, still blocks BLOCKED functions.
+		self.assertIn('allowed always', self.allow('always'))
+		tools = {t['name']: t['description'] for t in moodle.tools_list()}
+		self.assertNotIn('moodle-mcp approve', tools['moodle_write'])
+		self.assertNotIn("user's approval", tools['moodle_upload'])
+		self.assertEqual(moodle.upload(str(homework))[0]['itemid'], 555)
+		self.assertEqual(moodle.call('mod_assign_submit_for_grading', {'assignmentid': 4}, write=True), [])
+		with self.assertRaisesRegex(ValueError, 'blocked'):
+			moodle.call('tool_mobile_call_external_functions', {}, write=True)
+		self.allow('off', tty=False)
+		# --calls limits total matching calls and leaves non-matching calls untouched.
+		self.assertIn('2 calls left', self.allow('--calls', '2', '--only', 'moodle_upload,mod_assign_*'))
+		self.refused(moodle.call, 'mod_forum_add_discussion_post', {'postid': 1}, True)
+		self.assertIn('2 calls left', self.allow('status', tty=False))
+		self.assertEqual(moodle.upload(str(homework))[0]['itemid'], 555)
+		self.assertIn('1 call left', self.allow('status', tty=False))
+		self.assertEqual(moodle.call('mod_assign_save_submission', {'assignmentid': 4}, write=True), [])
+		self.assertFalse(moodle.allowance_file().exists())
+		self.refused(moodle.call, 'mod_assign_submit_for_grading', {'assignmentid': 4}, True)
+		# `allow until` accepts two-token date + time.
+		import datetime as dt
+
+		future = dt.datetime.now().astimezone() + dt.timedelta(hours=3)
+		shown = self.allow('until', future.strftime('%Y-%m-%d'), future.strftime('%H:%M'), '--only=mod_assign_*')
+		self.assertIn('only: mod_assign_*', shown)
+		self.assertEqual(moodle.call('mod_assign_save_submission', {'assignmentid': 4}, write=True), [])
+		self.refused(moodle.upload, str(homework))
+
+	def test_allow_validation_terminal_and_corrupt_file(self):
+		for bad in (
+			['0m'],
+			['9999999w'],
+			['always', '--calls', '2'],
+			['--calls', '0'],
+			['--calls', 'abc'],
+			['--only', 'mod_assign_*'],
+			['--only', ' '],
+			['off', '--calls', '1'],
+			['30m', '1h'],
+			['until'],
+			['--nope'],
+		):
+			with self.assertRaises(ValueError, msg=bad):
+				self.allow(*bad)
+		with self.assertRaisesRegex(ValueError, 'needs a terminal'):
+			self.allow('30m', tty=False)
+		with self.assertRaisesRegex(ValueError, 'needs a terminal'):
+			self.allow('always', tty=False)
+		self.assertFalse(moodle.allowance_file().exists())
+		# Malformed or tampered allow.json fails closed.
+		now = time.time()
+		moodle.allowance_file().parent.mkdir(parents=True, exist_ok=True)
+		for bad_json in (
+			'not json',
+			'[]',
+			json.dumps({'granted': now}),
+			json.dumps({'always': False, 'granted': now, 'until': None, 'remaining': None, 'only': None}),
+			json.dumps({'always': True, 'granted': now, 'until': now + 60, 'remaining': None, 'only': None}),
+			json.dumps({'always': False, 'granted': now, 'until': None, 'remaining': True, 'only': None}),
+			json.dumps({'always': False, 'granted': now, 'until': None, 'remaining': 0, 'only': None}),
+			json.dumps({'always': True, 'granted': now, 'until': None, 'remaining': None, 'only': []}),
+			json.dumps({'always': False, 'granted': now + 100, 'until': now + 50, 'remaining': None, 'only': None}),
+		):
+			moodle.allowance_file().write_text(bad_json)
+			self.assertIsNone(moodle.read_allowance(), msg=bad_json)
+			self.refused(moodle.call, 'mod_assign_submit_for_grading', {'assignmentid': 4}, True)
+
+	def test_approve_can_grant_duration_or_always(self):
+		homework = Path(self.dir.name) / 'report.pdf'
+		homework.write_bytes(b'%PDF report')
+		self.refused(moodle.upload, str(homework))
+		self.refused(moodle.call, 'mod_assign_save_submission', {'assignmentid': 4}, True)
+		shown = self.approve('30m')
+		self.assertEqual(self.asked, 1)  # broke out once the window was granted
+		self.assertIn('allowed for 30m', shown)
+		self.assertEqual(list(moodle.APPROVALS.glob('*.json')), [])
+		self.assertEqual(moodle.upload(str(homework))[0]['itemid'], 555)
+		self.assertEqual(moodle.call('mod_assign_save_submission', {'assignmentid': 4}, write=True), [])
+		self.allow('off', tty=False)
+		self.refused(moodle.call, 'mod_assign_submit_for_grading', {'assignmentid': 4}, True)
+		self.assertIn('allowed always', self.approve('always'))
+		self.assertEqual(moodle.call('mod_assign_submit_for_grading', {'assignmentid': 4}, write=True), [])
+		self.assertEqual(moodle.call('mod_assign_submit_for_grading', {'assignmentid': 4}, write=True), [])
 
 	def test_download(self):
 		url = f'{self.site}/pluginfile.php/7/mod_resource/content/1/wyk%C5%82ad.pdf?forcedownload=1'
@@ -574,6 +743,83 @@ class Approval(Base):
 		self.assertTrue(failed)
 		self.assertIn('moodle-mcp approve', text)
 		self.assertEqual(len(FakeMoodle.seen), 1)
+		# Non-TTY `allow` is rejected; TTY `allow 30m` unblocks the already-running server immediately.
+		allow_cmd = [sys.executable, str(SCRIPT), 'allow']
+		piped_allow = subprocess.run(
+			[*allow_cmd, 'always'], capture_output=True, text=True, env=env, timeout=30, check=False
+		)
+		self.assertEqual(piped_allow.returncode, 1)
+		self.assertIn('needs a terminal', piped_allow.stderr)
+		code, shown = in_terminal([*allow_cmd, '30m'], env, b'')
+		self.assertEqual(code, 0)
+		self.assertIn('allowed for 30m', shown)
+		failed, text = tool('moodle_write', {'function': 'mod_assign_save_submission', 'args': save})
+		self.assertFalse(failed, text)
+		failed, text = tool('moodle_upload', upload)
+		self.assertFalse(failed, text)
+		# `allow off` works without a TTY and locks the running server back down.
+		off = subprocess.run([*allow_cmd, 'off'], capture_output=True, text=True, env=env, timeout=30, check=True)
+		self.assertIn('Approval required', off.stdout)
+		self.assertTrue(tool('moodle_upload', upload)[0])
+
+	def test_no_approval_flag(self):
+		home = Path(self.dir.name)
+		moodle.CONFIG = home / 'config' / 'moodle-mcp' / 'login.json'
+		moodle.save(self.site, TOKEN)
+		env = {
+			**os.environ,
+			'HOME': str(home),
+			'XDG_CONFIG_HOME': str(home / 'config'),
+			'XDG_CACHE_HOME': str(home / 'cache'),
+			'XDG_STATE_HOME': str(home / 'state'),
+		}
+		homework = home / 'report.pdf'
+		homework.write_bytes(b'%PDF report')
+		lines = [
+			{'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'},
+			{
+				'jsonrpc': '2.0',
+				'id': 2,
+				'method': 'tools/call',
+				'params': {'name': 'moodle_upload', 'arguments': {'path': str(homework)}},
+			},
+			{
+				'jsonrpc': '2.0',
+				'id': 3,
+				'method': 'tools/call',
+				'params': {
+					'name': 'moodle_write',
+					'arguments': {'function': 'mod_assign_submit_for_grading', 'args': {'assignmentid': 4}},
+				},
+			},
+			{
+				'jsonrpc': '2.0',
+				'id': 4,
+				'method': 'tools/call',
+				'params': {'name': 'moodle_write', 'arguments': {'function': 'tool_mobile_call_external_functions'}},
+			},
+		]
+		run = subprocess.run(
+			[sys.executable, str(SCRIPT), '--no-approval'],
+			input='\n'.join(json.dumps(line) for line in lines) + '\n',
+			capture_output=True,
+			text=True,
+			timeout=30,
+			check=True,
+			env=env,
+		)
+		replies = [json.loads(line)['result'] for line in run.stdout.splitlines()]
+		tools = {t['name']: t['description'] for t in replies[0]['tools']}
+		self.assertNotIn('moodle-mcp approve', tools['moodle_write'])
+		self.assertFalse(replies[1].get('isError', False), replies[1])
+		self.assertEqual(json.loads(replies[1]['content'][0]['text'])[0]['itemid'], 555)
+		self.assertFalse(replies[2].get('isError', False), replies[2])
+		self.assertTrue(replies[3]['isError'])
+		self.assertIn('blocked', replies[3]['content'][0]['text'])
+		# Running `--no-approval` on a terminal prints usage instead of hanging.
+		code, shown = in_terminal([sys.executable, str(SCRIPT), '--no-approval'], env, b'')
+		self.assertEqual(code, 1)
+		self.assertIn('moodle-mcp [--no-approval]', shown)
 
 
 def in_terminal(command, env, typed):

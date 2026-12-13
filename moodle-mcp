@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """MCP server for Moodle (web services), over stdio.
 
-moodle-mcp                serve MCP on stdin/stdout (what agents run)
-moodle-mcp login <site>   sign in and save the access key
-moodle-mcp approve        approve or deny the uploads and changes that agents asked for
-moodle-mcp <link>         (run by the browser) pass the moodlemobile:// sign-in link to a waiting login
+moodle-mcp [--no-approval]  serve MCP on stdin/stdout (what agents run)
+moodle-mcp login <site>     sign in and save the access key
+moodle-mcp approve          approve or deny the uploads and changes that agents asked for
+moodle-mcp allow [ARG...]   allow uploads and changes for a time, always, or turn it off
+moodle-mcp <link>           (run by the browser) pass the moodlemobile:// sign-in link to a waiting login
 """
 
 import base64
 import binascii
 import datetime as dt
+import fcntl
+import fnmatch
 import getpass
 import hashlib
 import html
@@ -32,9 +35,25 @@ CACHE = Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache') / 'mood
 APPROVALS = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local' / 'state') / 'moodle-mcp' / 'approvals'
 PENDING_TTL = 3600
 APPROVAL_TTL = 600
+MAX_DURATION = 3650 * 86400
+UNITS = {'s': 1, 'm': 60, 'h': 3600, 'd': 86400, 'w': 604800}
 MAX_DOWNLOAD = 200 << 20
 # call_external_functions would run any other function past these checks.
 BLOCKED = re.compile(r'token|autologin|key|password|call_external')
+
+ALLOW_USAGE = """Allow uploads and changes without per-call `moodle-mcp approve`.
+
+moodle-mcp allow                         show the current allowance
+moodle-mcp allow status                  show the current allowance
+moodle-mcp allow <duration> [OPTIONS]    allow for e.g. 30m, 2h, 1h30m, 1d, 1w
+moodle-mcp allow until <time> [OPTIONS]  allow until HH:MM or YYYY-MM-DD[T| ]HH:MM
+moodle-mcp allow always [OPTIONS]        allow without asking until turned off
+moodle-mcp allow --calls N [OPTIONS]     allow the next N calls
+moodle-mcp allow off                     require approval for every call again
+
+Options:
+  --calls N         allow at most N calls (not with always)
+  --only PAT,...    limit to matching calls (moodle_upload, moodle_write, or function globs like mod_assign_*)"""
 
 READ_HELP = """Call a read-only Moodle web-service function as the user; returns its JSON.
 HTML is flattened to text (images become `(image <url>)`), empty fields are dropped, Unix timestamps get a `<field>_local` twin.
@@ -51,11 +70,14 @@ Common calls:
 - message_popup_get_popup_notifications {useridto}, core_message_get_conversations {userid}
 Only functions with _get_, _search_ or _list_ in their name run here; moodle_write runs the rest."""
 
-WRITE_HELP = """Call a Moodle web-service function that changes something, as the user; returns its JSON.
-Every call needs the user's approval. The first call changes nothing and returns an approval ID: tell the user,
-who checks it with `moodle-mcp approve` in a terminal; then repeat the same call. One approval runs one call.
-Submissions, posts and messages are seen by teachers and other students.
-Hand in homework (the user approves each step):
+WRITE_APPROVAL = (
+	"By default every call needs the user's approval. The first call changes nothing and returns an approval ID: "
+	'tell the user, who checks it with `moodle-mcp approve` (or opens a window with `moodle-mcp allow`) in a '
+	'terminal; then repeat the same call.\n'
+)
+
+WRITE_BODY = """Submissions, posts and messages are seen by teachers and other students.
+Hand in homework:
 1. moodle_upload each file into one draft area (pass the first upload's itemid to the rest)
 2. mod_assign_save_submission {assignmentid, plugindata: {files_filemanager: <itemid>}}
    (online text: plugindata.onlinetext_editor {text, format: 1, itemid: <itemid>})
@@ -65,6 +87,12 @@ Other common calls:
 - core_message_send_instant_messages {messages: [{touserid, text}]}
 - core_completion_update_activity_completion_status_manually {cmid, completed}
 Functions that handle keys, tokens or passwords, or call other functions, are blocked."""
+
+WRITE_HEAD = 'Call a Moodle web-service function that changes something, as the user; returns its JSON.\n'
+WRITE_HELP = f'{WRITE_HEAD}{WRITE_APPROVAL}{WRITE_BODY}'
+
+UPLOAD_BASE = 'Upload a local file into a private draft area on Moodle; returns the draft `itemid` for moodle_write.'
+UPLOAD_HELP = f"{UPLOAD_BASE} By default needs the user's approval, as moodle_write does."
 
 FUNCTION_ARGS = {
 	'type': 'object',
@@ -90,8 +118,7 @@ TOOLS = [
 	},
 	{
 		'name': 'moodle_upload',
-		'description': 'Upload a local file into a private draft area on Moodle; returns the draft `itemid` for moodle_write. '
-		'Needs the user\'s approval, as moodle_write does: repeat the call after they run `moodle-mcp approve`.',
+		'description': UPLOAD_HELP,
 		'inputSchema': {
 			'type': 'object',
 			'properties': {
@@ -207,25 +234,300 @@ def read_ticket(path):
 	return record if record.get('digest') == digest and path.name == f'{digest[:16]}.json' else None
 
 
-def write_ticket(path, record):
-	APPROVALS.mkdir(mode=0o700, parents=True, exist_ok=True)
+def write_json(path, record):
+	path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
 	partial = path.with_name(f'{path.name}.part')
 	with open(os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w', encoding='utf-8') as file:
 		json.dump(record, file, ensure_ascii=False)
 	os.replace(partial, path)
 
 
-def approval(action):
-	"""Uses up the user's approval of exactly this action, or files it for `moodle-mcp approve` and refuses."""
+def write_ticket(path, record):
+	write_json(path, record)
+
+
+def allowance_file():
+	return APPROVALS.parent / 'allow.json'
+
+
+def is_number(value):
+	return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def parse_duration(text):
+	"""Parses durations like '30m', '2h', '1h30m', '7d' into positive seconds, or returns None."""
+	low = text.strip().lower()
+	if not re.fullmatch(r'(?:\d+[smhdw])+', low):
+		return None
+	total = sum(int(amount) * UNITS[unit] for amount, unit in re.findall(r'(\d+)([smhdw])', low))
+	return total if total > 0 else None
+
+
+def parse_until(text, now=None):
+	"""Parses 'HH:MM[:SS]' or an ISO date-time into a future unix timestamp."""
+	raw = text.strip()
+	base = dt.datetime.fromtimestamp(time.time() if now is None else now).astimezone()
+	if match := re.fullmatch(r'(\d{1,2}):(\d{2})(?::(\d{2}))?', raw):
+		hour, minute, second = int(match[1]), int(match[2]), int(match[3] or 0)
+		day = base.date()
+		try:
+			target = dt.datetime(day.year, day.month, day.day, hour, minute, second).astimezone()
+		except ValueError:
+			raise ValueError(f'Not a valid time: {text!r}.') from None
+		if target <= base:
+			tomorrow = day + dt.timedelta(days=1)
+			target = dt.datetime(tomorrow.year, tomorrow.month, tomorrow.day, hour, minute, second).astimezone()
+		return target.timestamp()
+	iso = f'{raw[:-1]}+00:00' if raw.endswith(('Z', 'z')) else raw
+	try:
+		target = dt.datetime.fromisoformat(iso)
+	except ValueError:
+		raise ValueError(f'Not a valid time: {text!r} (use e.g. 22:00 or 2026-12-14T18:00).') from None
+	if target.tzinfo is None:
+		target = target.astimezone()
+	if target <= base:
+		raise ValueError(f'{text!r} is in the past.')
+	if target.timestamp() - base.timestamp() > MAX_DURATION:
+		raise ValueError('That time is too far ahead; use `moodle-mcp allow always` instead.')
+	return target.timestamp()
+
+
+def format_duration(seconds):
+	total = max(1, round(seconds))
+	parts = []
+	for label, size in (('d', 86400), ('h', 3600), ('m', 60), ('s', 1)):
+		if total >= size:
+			count, total = divmod(total, size)
+			parts.append(f'{count}{label}')
+		if len(parts) == 2:
+			break
+	return ''.join(parts)
+
+
+def read_allowance(now=None):
+	path = allowance_file()
+	try:
+		record = json.loads(path.read_text(encoding='utf-8'))
+	except (OSError, ValueError):
+		return None
+	if not isinstance(record, dict):
+		return None
+	always = record.get('always')
+	granted = record.get('granted')
+	until = record.get('until')
+	remaining = record.get('remaining')
+	only = record.get('only')
+	if not isinstance(always, bool) or not is_number(granted):
+		return None
+	if until is not None and not is_number(until):
+		return None
+	if remaining is not None and not (type(remaining) is int and remaining > 0):
+		return None
+	if only is not None and (not isinstance(only, list) or not only or not all(isinstance(p, str) and p for p in only)):
+		return None
+	if always and (until is not None or remaining is not None):
+		return None
+	if not always and until is None and remaining is None:
+		return None
+	if until is not None:
+		if granted > until:
+			return None
+		current = time.time() if now is None else now
+		if current >= until:
+			path.unlink(missing_ok=True)
+			return None
+	return {'always': always, 'granted': granted, 'until': until, 'remaining': remaining, 'only': only}
+
+
+def matches_allowance(action, allowance):
+	patterns = allowance.get('only')
+	if not patterns:
+		return True
+	targets = [action.get('tool', '')]
+	if action.get('function'):
+		targets.append(action['function'])
+	return any(fnmatch.fnmatchcase(target, pattern) for pattern in patterns for target in targets)
+
+
+def consume_allowance(action):
+	"""Returns True if an active allowance covers action, decrementing its call count if limited."""
+	allowance = read_allowance()
+	if not allowance or not matches_allowance(action, allowance):
+		return False
+	if allowance['remaining'] is None:
+		return True
+	path = allowance_file()
+	lock_path = path.with_name('.allow.lock')
+	path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+	with open(os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600), 'r+', encoding='utf-8') as lock:
+		fcntl.flock(lock, fcntl.LOCK_EX)
+		current = read_allowance()
+		if not current or not matches_allowance(action, current):
+			return False
+		if current['remaining'] is None:
+			return True
+		left = current['remaining'] - 1
+		if left <= 0:
+			path.unlink(missing_ok=True)
+		else:
+			write_json(path, {**current, 'remaining': left})
+		return True
+
+
+def grant_allowance(*, always=False, until=None, remaining=None, only=None):
+	record = {'always': always, 'granted': time.time(), 'until': until, 'remaining': remaining, 'only': only}
+	write_json(allowance_file(), record)
+	# Clear waiting tickets already covered by an unrestricted call count.
+	if remaining is None and APPROVALS.exists():
+		for path in APPROVALS.glob('*.json'):
+			ticket = read_ticket(path)
+			if ticket and ticket.get('approved') is None and matches_allowance(ticket['action'], record):
+				path.unlink(missing_ok=True)
+	return record
+
+
+def format_allowance(allowance, now=None):
+	if not allowance:
+		return 'Approval required for every upload and write.'
+	parts = []
+	if allowance['always']:
+		parts.append('always')
+	elif allowance['until'] is not None:
+		current = time.time() if now is None else now
+		left = format_duration(allowance['until'] - current)
+		end = dt.datetime.fromtimestamp(allowance['until']).astimezone().strftime('%Y-%m-%d %H:%M')
+		parts.append(f'for {left} (until {end})')
+	if allowance['remaining'] is not None:
+		count = allowance['remaining']
+		parts.append(f'{count} {"call" if count == 1 else "calls"} left')
+	scope = f' (only: {", ".join(plain(p) for p in allowance["only"])})' if allowance['only'] else ''
+	return f'Uploads and writes allowed {", ".join(parts)}{scope}.'
+
+
+def parse_patterns(raw):
+	patterns = [part.strip() for part in raw.split(',')]
+	if not patterns or any(not pat or re.search(r'[\s\x00-\x1f\x7f]', pat) for pat in patterns):
+		raise ValueError(f'Bad --only pattern: {raw!r}.')
+	return patterns
+
+
+def allow(args):
+	"""Shows, grants or revokes an allowance that skips per-call `moodle-mcp approve`."""
+	if args in ([], ['status']):
+		print(format_allowance(read_allowance()))
+		return
+	if args in (['-h'], ['--help']):
+		print(ALLOW_USAGE)
+		return
+	if args == ['off']:
+		allowance_file().unlink(missing_ok=True)
+		print('Approval required for every upload and write.')
+		return
+	always = False
+	until = None
+	remaining = None
+	only = []
+	mode = None
+	index = 0
+	while index < len(args):
+		arg = args[index]
+		if arg in ('-h', '--help'):
+			print(ALLOW_USAGE)
+			return
+		if arg == '--calls' or arg.startswith('--calls='):
+			if arg == '--calls':
+				index += 1
+				if index >= len(args):
+					raise ValueError('--calls needs a positive integer.')
+				value = args[index]
+			else:
+				value = arg.partition('=')[2]
+			if remaining is not None:
+				raise ValueError('--calls given more than once.')
+			if not re.fullmatch(r'[1-9]\d*', value):
+				raise ValueError('--calls must be a positive integer.')
+			remaining = int(value)
+		elif arg == '--only' or arg.startswith('--only='):
+			if arg == '--only':
+				index += 1
+				if index >= len(args):
+					raise ValueError('--only needs a pattern.')
+				value = args[index]
+			else:
+				value = arg.partition('=')[2]
+			only.extend(parse_patterns(value))
+		elif arg == 'until':
+			if mode is not None:
+				raise ValueError('Give only one of: <duration>, until <time>, or always.')
+			index += 1
+			if index >= len(args):
+				raise ValueError('until needs a time, e.g. 22:00 or 2026-12-14T18:00.')
+			when = args[index]
+			if (
+				re.fullmatch(r'\d{4}-\d{2}-\d{2}', when)
+				and index + 1 < len(args)
+				and re.fullmatch(r'\d{1,2}:\d{2}(?::\d{2})?(?:[Zz]|[+-]\d{2}:\d{2})?', args[index + 1])
+			):
+				index += 1
+				when = f'{when} {args[index]}'
+			until = parse_until(when)
+			mode = 'until'
+		elif arg == 'always':
+			if mode is not None:
+				raise ValueError('Give only one of: <duration>, until <time>, or always.')
+			always = True
+			mode = 'always'
+		elif arg in ('off', 'status'):
+			raise ValueError(f'`{arg}` cannot be combined with other arguments.')
+		elif arg.startswith('-'):
+			raise ValueError(f'Unknown option {arg!r}.\n\n{ALLOW_USAGE}')
+		else:
+			if mode is not None:
+				raise ValueError('Give only one of: <duration>, until <time>, or always.')
+			duration = parse_duration(arg)
+			if duration is None:
+				raise ValueError(f'Not a duration or command: {arg!r} (try e.g. 30m, 2h, until 22:00, always, off).')
+			if duration > MAX_DURATION:
+				raise ValueError('Duration is too long; use `moodle-mcp allow always` instead.')
+			until = time.time() + duration
+			mode = 'duration'
+		index += 1
+	if always and remaining is not None:
+		raise ValueError('Cannot combine `always` with `--calls`.')
+	if not always and until is None and remaining is None:
+		raise ValueError('Give a duration (e.g. 30m, 2h), `until <time>`, `--calls N`, or `always`.')
+	if not (sys.stdin.isatty() and sys.stdout.isatty()):
+		raise ValueError('allow needs a terminal: run it yourself, not through an agent.')
+	dedup = list(dict.fromkeys(only)) if only else None
+	record = grant_allowance(always=always, until=until, remaining=remaining, only=dedup)
+	print(format_allowance(record))
+
+
+def tools_list(no_approval=False):
+	allowance = None if no_approval else read_allowance()
+	if not (no_approval or (allowance and allowance['always'] and not allowance['only'])):
+		return TOOLS
+	descriptions = {'moodle_write': f'{WRITE_HEAD}{WRITE_BODY}', 'moodle_upload': UPLOAD_BASE}
+	return [{**tool, 'description': descriptions.get(tool['name'], tool['description'])} for tool in TOOLS]
+
+
+def approval(action, no_approval=False):
+	"""Uses up an allowance or single approval of this action, or files it for `moodle-mcp approve` and refuses."""
+	if no_approval:
+		return
 	digest = digest_of(action)
 	ticket = APPROVALS / f'{digest[:16]}.json'
+	if consume_allowance(action):
+		ticket.unlink(missing_ok=True)
+		return
 	record = read_ticket(ticket)
 	if record and record['digest'] != digest:
 		record = None  # another action with the same file name
 	now = time.time()
 	waiting = (
 		f'Waiting for the user to approve this (ID {digest[:16]}): ask them to run `moodle-mcp approve` in a terminal '
-		f'on {os.uname().nodename}, then repeat this call with the same arguments.'
+		f'on {os.uname().nodename} (or `moodle-mcp allow <duration|always>`), then repeat this call with the same '
+		'arguments.'
 	)
 	if record and record.get('approved') is True and 0 <= now - record.get('decided', 0) < APPROVAL_TTL:
 		try:
@@ -281,16 +583,28 @@ def approve():
 		print('Nothing waits for approval.')
 	for _, path, record in sorted(waiting, key=lambda item: item[0]):
 		print(describe(record))
-		yes = input('Type yes to approve, Enter to deny: ').strip().lower() == 'yes'
+		answer = input('Type yes, a duration (e.g. 30m, 2h), always, or Enter to deny: ').strip().lower()
+		if answer == 'always':
+			allowance = grant_allowance(always=True)
+			path.unlink(missing_ok=True)
+			print(f'{format_allowance(allowance)}\n')
+			break
+		duration = parse_duration(answer)
+		if duration is not None and duration <= MAX_DURATION:
+			allowance = grant_allowance(until=time.time() + duration)
+			path.unlink(missing_ok=True)
+			print(f'{format_allowance(allowance)}\n')
+			break
+		yes = answer == 'yes'
 		write_ticket(path, {**record, 'approved': yes, 'decided': time.time()})
 		print('Approved: the agent may repeat the call once in the next 10 minutes.\n' if yes else 'Denied.\n')
 
 
-def call(function, args, write=False):
+def call(function, args, write=False, no_approval=False):
 	check(function, write)
 	site, key = signed_in()
 	if write:
-		approval({'tool': 'moodle_write', 'site': site, 'function': function, 'args': args})
+		approval({'tool': 'moodle_write', 'site': site, 'function': function, 'args': args}, no_approval=no_approval)
 	# PHP keeps the last of repeated fields, so ours go after args or args could swap in an unchecked function
 	fields = [*flatten(args), ('wstoken', key), ('wsfunction', function), ('moodlewsrestformat', 'json')]
 	with post(f'{site}/webservice/rest/server.php', fields) as response:
@@ -302,15 +616,16 @@ def call(function, args, write=False):
 	return result
 
 
-def upload(path, itemid=0):
+def upload(path, itemid=0, no_approval=False):
 	site, key = signed_in()
 	given = Path(path).expanduser()
 	# Read once: the bytes that were approved are the bytes that are sent.
 	content = given.read_bytes()
 	name = re.sub(r'["\r\n]', '_', given.name)
 	itemid = int(itemid)
-	action = {'tool': 'moodle_upload', 'site': site, 'path': str(given.resolve()), 'name': name, 'itemid': itemid}
-	approval({**action, 'size': len(content), 'sha256': hashlib.sha256(content).hexdigest()})
+	if not no_approval:
+		action = {'tool': 'moodle_upload', 'site': site, 'path': str(given.resolve()), 'name': name, 'itemid': itemid}
+		approval({**action, 'size': len(content), 'sha256': hashlib.sha256(content).hexdigest()})
 	boundary = secrets.token_hex(16)
 	fields = {'token': key, 'filearea': 'draft', 'itemid': str(itemid)}
 	parts = [f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n' for k, v in fields.items()]
@@ -369,7 +684,7 @@ def download(url, directory=None):
 	return target
 
 
-def handle(method, params):
+def handle(method, params, no_approval=False):
 	if method == 'initialize':
 		return {
 			'protocolVersion': params.get('protocolVersion', '2025-06-18'),
@@ -379,16 +694,25 @@ def handle(method, params):
 	if method == 'ping':
 		return {}
 	if method == 'tools/list':
-		return {'tools': TOOLS}
+		return {'tools': tools_list(no_approval=no_approval)}
 	if method != 'tools/call':
 		raise LookupError(method)
 	try:
 		name, args = params.get('name'), params.get('arguments') or {}
 		if name in ('moodle_read', 'moodle_write'):
-			result = tidy(call(args.get('function'), args.get('args') or {}, write=name == 'moodle_write'))
+			result = tidy(
+				call(
+					args.get('function'),
+					args.get('args') or {},
+					write=name == 'moodle_write',
+					no_approval=no_approval,
+				)
+			)
 			text = json.dumps(result, ensure_ascii=False)
 		elif name == 'moodle_upload':
-			text = json.dumps(upload(str(args.get('path')), args.get('itemid') or 0), ensure_ascii=False)
+			text = json.dumps(
+				upload(str(args.get('path')), args.get('itemid') or 0, no_approval=no_approval), ensure_ascii=False
+			)
 		elif name == 'moodle_download':
 			text = str(download(str(args.get('url')), args.get('directory')))
 		else:
@@ -514,6 +838,12 @@ def main():
 		except (KeyboardInterrupt, EOFError):
 			sys.exit('\nmoodle-mcp: stopped; the rest still wait')
 		return
+	if args[:1] == ['allow']:
+		try:
+			allow(args[1:])
+		except (ValueError, OSError) as error:
+			sys.exit(f'moodle-mcp: {error}')
+		return
 	if args[:1] == ['login'] or (len(args) == 1 and args[0].startswith('moodlemobile:')):
 		try:
 			if args[0] != 'login':
@@ -527,7 +857,8 @@ def main():
 		except KeyboardInterrupt:
 			sys.exit('\nmoodle-mcp: cancelled')
 		return
-	if args or sys.stdin.isatty():
+	no_approval = args == ['--no-approval']
+	if (args and not no_approval) or sys.stdin.isatty():
 		sys.exit(__doc__.strip())
 	for line in sys.stdin:
 		try:
@@ -536,7 +867,7 @@ def main():
 		except (ValueError, KeyError, TypeError):
 			continue  # blank line or notification: nothing to answer
 		try:
-			reply = {'result': handle(message.get('method'), message.get('params') or {})}
+			reply = {'result': handle(message.get('method'), message.get('params') or {}, no_approval=no_approval)}
 		except LookupError:
 			reply = {'error': {'code': -32601, 'message': 'Method not found'}}
 		print(json.dumps({'jsonrpc': '2.0', 'id': request_id, **reply}), flush=True)
