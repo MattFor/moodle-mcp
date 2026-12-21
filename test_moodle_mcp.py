@@ -397,9 +397,18 @@ class Calls(Base):
 		self.assertEqual(len(FakeMoodle.seen), 3)
 
 	def test_args_cannot_replace_the_function(self):
-		args = {'wsfunction': 'mod_assign_submit_for_grading', 'moodlewsrestformat': 'xml'}
-		self.assertEqual(moodle.call('core_webservice_get_site_info', args)['userid'], 3)
-		self.assertEqual(FakeMoodle.seen[0][1][-1], ('moodlewsrestformat', 'json'))
+		names = ('wsfunction', 'wstoken', 'moodlewsrestformat', ' wsfunction', 'wsfunction\0', 'wsfunction[', '', 'a b')
+		for name in names:
+			for function, write in (('core_webservice_get_site_info', False), ('mod_assign_submit_for_grading', True)):
+				with self.assertRaisesRegex(ValueError, 'Not a parameter name'):
+					moodle.call(function, {name: 'mod_assign_submit_for_grading'}, write)
+		with self.assertRaisesRegex(ValueError, 'must be an object'):
+			moodle.call('core_webservice_get_site_info', ['wsfunction'])
+		self.assertEqual(FakeMoodle.seen, [])
+		# Names inside a value cannot reach our fields.
+		self.assertEqual(moodle.call('core_webservice_get_site_info', {'a': {'wsfunction': 'x'}})['userid'], 3)
+		sent = [name for name, _ in FakeMoodle.seen[0][1]]
+		self.assertEqual(sent, ['a[wsfunction]', *moodle.OUR_FIELDS])
 
 	def test_errors(self):
 		with self.assertRaisesRegex(ValueError, 'accessexception: Access control exception'):
@@ -414,6 +423,8 @@ class Calls(Base):
 	def test_upload(self):
 		homework = Path(self.dir.name) / 'zadanie 1 ł.pdf'
 		homework.write_bytes(b'%PDF homework\r\n--not-a-boundary')
+		with self.assertRaisesRegex(ValueError, 'is not a file'):
+			moodle.upload('/dev/zero')  # endless
 		self.refused(moodle.upload, str(homework))
 		self.assertEqual(FakeMoodle.seen, [])
 		shown = self.approve()
@@ -575,11 +586,17 @@ class Calls(Base):
 		self.assertEqual(FakeMoodle.seen[0][1], [('token', TOKEN)])
 		self.assertEqual(moodle.download(url), target)
 		mine = Path(self.dir.name) / 'mine'
+		mine.mkdir()
+		other = mine / 'wykład.pdf.part'  # a browser's unfinished download, say
+		other.write_text('not ours')
 		self.assertEqual(moodle.download(url, str(mine)), mine / 'wykład.pdf')
+		self.assertEqual(other.read_text(), 'not ours')
 		with self.assertRaisesRegex(ValueError, 'already exists'):
 			moodle.download(url, str(mine))
 		with self.assertRaisesRegex(ValueError, 'refused the file'):
 			moodle.download(f'{self.site}/pluginfile.php/9/gone.pdf')
+		with mock.patch.object(moodle, 'MAX_DOWNLOAD', 3), self.assertRaisesRegex(ValueError, 'larger than'):
+			moodle.download(f'{self.site}/pluginfile.php/8/mod_assign/introattachment/0/lab.ipynb')
 		self.assertEqual([p.name for p in moodle.CACHE.glob('*/*')], ['wykład.pdf'])
 		notebook = moodle.download(f'{self.site}/pluginfile.php/8/mod_assign/introattachment/0/lab.ipynb', str(mine))
 		self.assertEqual(json.loads(notebook.read_text()), {'cells': [], 'nbformat': 4})

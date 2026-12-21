@@ -40,6 +40,7 @@ UNITS = {'s': 1, 'm': 60, 'h': 3600, 'd': 86400, 'w': 604800}
 MAX_DOWNLOAD = 200 << 20
 # call_external_functions would run any other function past these checks.
 BLOCKED = re.compile(r'token|autologin|key|password|call_external')
+OUR_FIELDS = ('wstoken', 'wsfunction', 'moodlewsrestformat')
 
 ALLOW_USAGE = """Allow uploads and changes without per-call `moodle-mcp approve`.
 
@@ -173,6 +174,15 @@ def check(function, write):
 		raise ValueError('Functions that handle keys, tokens or passwords, or call other functions, are blocked.')
 	if not write and not re.search(r'_(get|search|list)_', function):
 		raise ValueError('Only read functions (_get_, _search_, _list_ in the name) run here; use moodle_write.')
+
+
+def check_args(args):
+	"""Refuses names that PHP could read as our own fields: it strips spaces and cuts names at NUL and [."""
+	if not isinstance(args, dict):
+		raise ValueError('args must be an object.')
+	for name in args:
+		if name in OUR_FIELDS or not re.fullmatch(r'[A-Za-z0-9_]+', name):
+			raise ValueError(f'Not a parameter name: {name!r}.')
 
 
 def flatten(value, prefix=''):
@@ -602,10 +612,12 @@ def approve():
 
 def call(function, args, write=False, no_approval=False):
 	check(function, write)
+	check_args(args)
 	site, key = signed_in()
 	if write:
 		approval({'tool': 'moodle_write', 'site': site, 'function': function, 'args': args}, no_approval=no_approval)
-	# PHP keeps the last of repeated fields, so ours go after args or args could swap in an unchecked function
+	# PHP keeps the last of repeated fields, so ours go last. That is not enough alone: it drops the fields past
+	# max_input_vars, so a long args could push ours out. check_args keeps args from naming them at all.
 	fields = [*flatten(args), ('wstoken', key), ('wsfunction', function), ('moodlewsrestformat', 'json')]
 	with post(f'{site}/webservice/rest/server.php', fields) as response:
 		result = json.load(response)
@@ -619,6 +631,8 @@ def call(function, args, write=False, no_approval=False):
 def upload(path, itemid=0, no_approval=False):
 	site, key = signed_in()
 	given = Path(path).expanduser()
+	if given.exists() and not given.is_file():
+		raise ValueError(f'{given} is not a file.')
 	# Read once: the bytes that were approved are the bytes that are sent.
 	content = given.read_bytes()
 	name = re.sub(r'["\r\n]', '_', given.name)
@@ -658,29 +672,30 @@ def download(url, directory=None):
 	if directory and target.exists():
 		raise ValueError(f'{target} already exists; pick another directory.')
 	folder.mkdir(parents=True, exist_ok=True)
-	partial = target.with_name(f'{name}.part')
-	with post(f'{parts.scheme}://{parts.netloc}{path}', {'token': key}) as response:
-		is_json = response.headers.get_content_type() == 'application/json'
-		size = 0
-		with open(partial, 'wb') as file:
-			while chunk := response.read(1 << 16):
-				size += len(chunk)
-				if size > MAX_DOWNLOAD:
-					partial.unlink()
-					raise ValueError('File is larger than 200 MB.')
-				file.write(chunk)
-	# Notebooks also come as JSON; only Moodle's error object is a refusal.
-	if is_json and size < 1 << 16:
-		body = partial.read_bytes()
-		try:
-			reply = json.loads(body)
-		except ValueError:
-			reply = None
-		refused = isinstance(reply, dict) and 'errorcode' in reply
-		if refused:
-			partial.unlink()
-			raise ValueError(f'Moodle refused the file: {body[:500].decode("utf-8", "replace")}')
-	os.replace(partial, target)
+	# A name of its own: `<name>.part` may be somebody else's file.
+	partial = folder / f'.moodle-mcp-{secrets.token_hex(8)}.part'
+	try:
+		with post(f'{parts.scheme}://{parts.netloc}{path}', {'token': key}) as response:
+			is_json = response.headers.get_content_type() == 'application/json'
+			size = 0
+			with open(partial, 'xb') as file:
+				while chunk := response.read(1 << 16):
+					size += len(chunk)
+					if size > MAX_DOWNLOAD:
+						raise ValueError('File is larger than 200 MB.')
+					file.write(chunk)
+		# Notebooks also come as JSON; only Moodle's error object is a refusal.
+		if is_json and size < 1 << 16:
+			body = partial.read_bytes()
+			try:
+				reply = json.loads(body)
+			except ValueError:
+				reply = None
+			if isinstance(reply, dict) and 'errorcode' in reply:
+				raise ValueError(f'Moodle refused the file: {body[:500].decode("utf-8", "replace")}')
+		os.replace(partial, target)
+	finally:
+		partial.unlink(missing_ok=True)
 	return target
 
 
