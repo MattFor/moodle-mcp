@@ -625,6 +625,9 @@ def call(function, args, write=False, no_approval=False):
 		expired = result.get('errorcode') == 'invalidtoken'
 		hint = f' The key is no longer valid: run `moodle-mcp login {site}` in a terminal.' if expired else ''
 		raise ValueError(f'{result.get("errorcode")}: {result.get("message")}{hint}')
+	if isinstance(result, dict):
+		# core_webservice_get_site_info returns it, and it opens the user's files without a login.
+		result.pop('userprivateaccesskey', None)
 	return result
 
 

@@ -90,7 +90,7 @@ class FakeMoodle(BaseHTTPRequestHandler):
 					}
 				]
 			elif function == 'core_webservice_get_site_info':
-				body = {'userid': 3, 'fullname': 'Test Student'}
+				body = {'userid': 3, 'fullname': 'Test Student', 'userprivateaccesskey': 'f' * 32}
 			elif function in (
 				'mod_assign_save_submission',
 				'mod_assign_submit_for_grading',
@@ -384,7 +384,7 @@ class Calls(Base):
 		homework = Path(self.dir.name) / 'report.pdf'
 		homework.write_bytes(b'%PDF report')
 		moodle.save(self.site, READ_ONLY)
-		self.assertEqual(moodle.call('core_webservice_get_site_info', {})['userid'], 3)
+		self.assertEqual(moodle.call('core_webservice_get_site_info', {}), {'userid': 3, 'fullname': 'Test Student'})
 		self.refused(moodle.call, 'mod_assign_submit_for_grading', {'assignmentid': 4}, True)
 		self.refused(moodle.upload, str(homework))
 		self.approve()

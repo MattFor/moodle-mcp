@@ -7,6 +7,7 @@
 - `moodle_read` could run a function that changes something, without approval, when its `args` had thousands of fields. Parameter names that Moodle reserves are now refused.
 - `moodle_download` overwrote a file named `<name>.part` in the folder you chose, and left a partial file after a lost connection.
 - `moodle_upload` of a device such as `/dev/zero` never ended.
+- The reply to `core_webservice_get_site_info` contained your private file access key. It is now left out.
 
 ## [1.2.0] - 19:37 CET 13-12-2026
 
