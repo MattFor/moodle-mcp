@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [1.2.1] - 14:59 CET 22-12-2026
 
 ### Fixed
 
@@ -53,6 +53,7 @@
 - `moodle-mcp login <site>`: signs in through the browser, which hands the key back to the terminal, or with a password on sites without single sign-on.
 - `install`: registers the `moodlemobile://` link handler and, with `--mcp`, the server with Claude Code, Codex, Copilot CLI and Cursor.
 
+[1.2.1]: https://github.com/MattFor/moodle-mcp/releases/tag/v1.2.1
 [1.2.0]: https://github.com/MattFor/moodle-mcp/releases/tag/v1.2.0
 [1.1.0]: https://github.com/MattFor/moodle-mcp/releases/tag/v1.1.0
 [1.0.3]: https://github.com/MattFor/moodle-mcp/releases/tag/v1.0.3
