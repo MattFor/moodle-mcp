@@ -6,6 +6,8 @@
 
 MCP server that lets AI agents use a Moodle account: courses, deadlines, grades, files and homework submissions.
 
+![Moodle MCP on a made-up site: the sign-in and the allowances, two deadlines and two grades with feedback as an agent reads them, and moodle-mcp approve asking before a report is handed in](docs/images/showcase.png)
+
 <!-- mcp-name: io.github.MattFor/moodle-mcp -->
 
 ## Requirements
