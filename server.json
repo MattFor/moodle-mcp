@@ -1,0 +1,22 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.MattFor/moodle-mcp",
+  "description": "Lets AI agents use a Moodle account: courses, deadlines, grades, files, forums and messages",
+  "title": "Moodle MCP",
+  "repository": {
+    "url": "https://github.com/MattFor/moodle-mcp",
+    "source": "github"
+  },
+  "version": "1.2.1",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "registryBaseUrl": "https://pypi.org",
+      "identifier": "moodle-mcp-server",
+      "version": "1.2.1",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}

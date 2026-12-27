@@ -3,17 +3,21 @@ name: Release
 on:
   push:
     tags: ['v*']
+  # Manual run publishes the committed server.json for the current PyPI release to the MCP Registry.
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   ci:
+    if: github.event_name == 'push'
     uses: ./.github/workflows/ci.yml
 
   release:
     name: GitHub release
     needs: ci
+    if: github.event_name == 'push'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -27,9 +31,13 @@ jobs:
           name: dist
           path: dist
 
-      - name: Check the tag against the version
+      - name: Check the tag against the versions
         # The wheel takes its version from VERSION in the script
-        run: ls "dist/moodle_mcp_server-${GITHUB_REF_NAME#v}-py3-none-any.whl"
+        run: |
+          t=${GITHUB_REF_NAME#v}
+          ls "dist/moodle_mcp_server-$t-py3-none-any.whl"
+          n=$(grep -c "\"version\": \"$t\"" server.json)
+          [ "$n" = 2 ] || { echo "::error file=server.json::server.json does not name $t twice"; exit 1; }
 
       - name: Release notes from the changelog
         run: |
@@ -45,6 +53,7 @@ jobs:
   pypi:
     name: Publish to PyPI
     needs: release
+    if: github.event_name == 'push'
     runs-on: ubuntu-24.04
     environment:
       name: pypi
@@ -59,3 +68,36 @@ jobs:
           path: dist
 
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+
+  # The registry checks that the PyPI package exists and that its README names io.github.MattFor/moodle-mcp.
+  mcp-registry:
+    name: Publish to the MCP Registry
+    needs: pypi
+    if: always() && (github.event_name == 'workflow_dispatch' || needs.pypi.result == 'success')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install mcp-publisher
+        # Pinned with GitHub's digest of the release asset; Dependabot does not update it.
+        run: |
+          curl -fsSL -o mcp-publisher.tar.gz https://github.com/modelcontextprotocol/registry/releases/download/v1.8.21/mcp-publisher_linux_amd64.tar.gz
+          echo "ca2e5b24e8fc2718be4bb58ab086b39b7d60c79840c24b2057bc3f36d6ab2a59  mcp-publisher.tar.gz" | sha256sum -c
+          tar -xzf mcp-publisher.tar.gz mcp-publisher
+
+      - name: Log in with GitHub OIDC
+        run: ./mcp-publisher login github-oidc
+
+      - name: Publish
+        run: |
+          for i in 1 2 3 4 5; do
+            echo "MCP Registry publish attempt $i/5"
+            if ./mcp-publisher publish; then exit 0; fi
+            sleep 15
+          done
+          exit 1

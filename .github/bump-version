@@ -1,7 +1,9 @@
 #!/bin/sh
 
-# Run by `release` with the new version: the MCP handshake reports it.
+# Run by `release` with the new version: the MCP handshake and server.json report it.
 
 set -eu
 
-sed -i "s/^VERSION = '.*'/VERSION = '$1'/" "$(dirname "$0")/../moodle-mcp"
+dir=$(dirname "$0")/..
+sed -i "s/^VERSION = '.*'/VERSION = '$1'/" "$dir/moodle-mcp"
+sed -i "s/\"version\": \"[^\"]*\"/\"version\": \"$1\"/" "$dir/server.json"
