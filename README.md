@@ -19,7 +19,7 @@ Website: [moodle.mattfor.com](https://moodle.mattfor.com), for students and teac
 ## Requirements
 
 - Linux, Python 3.10+, `~/.local/bin` on `PATH`
-- A Moodle site that allows the Moodle app
+- A [Moodle](https://moodle.org) site that allows the Moodle app
 - Any MCP client: Claude Code, Codex, Copilot CLI, Cursor, …
 
 ## Install
