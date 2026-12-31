@@ -3,7 +3,10 @@
 [![CI](https://github.com/MattFor/moodle-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/MattFor/moodle-mcp/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/moodle-mcp-server)](https://pypi.org/project/moodle-mcp-server/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![MCP Registry](https://img.shields.io/badge/MCP%20Registry-moodle--mcp-blue)](https://registry.modelcontextprotocol.io/v0/servers?search=io.github.MattFor/moodle-mcp)
+[![MCP Registry](https://img.shields.io/badge/MCP%20Registry-moodle--mcp-blue)](https://registry.modelcontextprotocol.io/?q=io.github.MattFor/moodle-mcp)
+![|](https://img.shields.io/badge/-6e7681?style=flat)
+[![Discord](https://img.shields.io/badge/Discord-5865F2?logo=discord&logoColor=white)](https://discord.gg/T2yNra8A9x)
+[![Ko-fi](https://img.shields.io/badge/Ko--fi-FF5E5B?logo=kofi&logoColor=white)](https://ko-fi.com/mattfor)
 
 MCP server that lets AI agents use a Moodle account: courses, deadlines, grades, files and homework submissions.
 
