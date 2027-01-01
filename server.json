@@ -3,6 +3,7 @@
   "name": "io.github.MattFor/moodle-mcp",
   "description": "Lets AI agents use a Moodle account: courses, deadlines, grades, files, forums and messages",
   "title": "Moodle MCP",
+  "websiteUrl": "https://moodle.mattfor.com",
   "repository": {
     "url": "https://github.com/MattFor/moodle-mcp",
     "source": "github"
